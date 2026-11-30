@@ -113,6 +113,10 @@ struct myExampleTask {
       auto mcParticle = track.mcParticle();
       if (abs(mcParticle.pdgCode()) != 13) // Is a muon
         continue;
+      if (track.trackType() != 0)
+        // enforce global muon tracks to prevent double counting
+        // Still working on all of the 5 match-candidates
+        continue;
       auto muID = mcParticle.globalIndex(); // check this later globalindex might be a bad idea
 
       std::string signalBitmap;
@@ -137,7 +141,9 @@ struct myExampleTask {
       outputLog << signalBitmap << ", 13"; //"==== Forward muon decay chain for id: " << muID << " : mu";
 
       // of questionable theoretical rigidity && (abs(mcPart.getGenStatusCode()) > 80 || mcPart.getGenStatusCode() == 0)
-      while (mcPart.has_mothers()) {
+      // added exclusion of di-quarks [ intermediate], gluons, and quark level stuffs.
+      // still outputting all MFTcandidates, i.e.g x5 multiplier
+      while (mcPart.has_mothers() && (mcPartPDG == 13 || mcPartPDG > 21) && !(abs(mcPartPDG) >= 1000 && abs(mcPartPDG) < 10000 && (abs(mcPartPDG) / 10) % 10 == 0 && (abs(mcPartPDG) % 10 == 1 || abs(mcPartPDG) % 10 == 3))) {
         outputLog << ", " << mcPartPDG;
         prevMcPart = *(mcPart);
         mcPart = *(mcPart.mothers_first_as<aod::McParticles>());
