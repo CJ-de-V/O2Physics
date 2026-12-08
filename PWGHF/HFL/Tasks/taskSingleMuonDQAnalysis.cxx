@@ -9,7 +9,7 @@
 // granted to it by virtue of its status as an Intergovernmental Organization
 // or submit itself to any jurisdiction.
 
-/// \brief Reads reduced muons from MC and real-data TableMaker outputs.
+/// \brief Produces a compact muon table and template histograms from reduced DQ data.
 /// \author Contact: cornelius.johannes.de.villiers@cern.ch
 
 #include "PWGDQ/Core/AnalysisCut.h"
@@ -31,7 +31,6 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
 
 using namespace o2;
 using namespace o2::framework;
@@ -47,17 +46,12 @@ DECLARE_SOA_COLUMN(DcaXY, dcaXY, float);
 DECLARE_SOA_TABLE(MuonInfo, "AOD", "MUINF",
                   o2::soa::Index<>,
                   reducedmuon::FilteringFlags,
-                  reducedmuon::Pt, reducedmuon::Eta, reducedmuon::Phi, reducedmuon::Sign,
+                  reducedmuon::Pt, reducedmuon::Eta, reducedmuon::Phi,
                   muonreader::NAssociations,
-                  reducedmuon::Px<reducedmuon::Pt, reducedmuon::Phi>,
-                  reducedmuon::Py<reducedmuon::Pt, reducedmuon::Phi>,
-                  reducedmuon::Pz<reducedmuon::Pt, reducedmuon::Eta>,
-                  reducedmuon::P<reducedmuon::Pt, reducedmuon::Eta>,
                   fwdtrack::PDca, fwdtrack::RAtAbsorberEnd,
                   fwdtrack::Chi2, fwdtrack::Chi2MatchMCHMID, fwdtrack::Chi2MatchMCHMFT,
                   fwdtrack::MatchScoreMCHMFT, fwdtrack::TrackType,
                   reducedmuon::FwdDcaX, reducedmuon::FwdDcaY, muonreader::DcaXY,
-                  fwdtrack::TrackTime, fwdtrack::TrackTimeRes,
                   fwdtrack::X, fwdtrack::Y, fwdtrack::Z, reducedmuon::RawPhi, fwdtrack::Tgl, fwdtrack::Signed1Pt,
                   fwdtrack::CXX, fwdtrack::CYY, fwdtrack::CPhiPhi,
                   fwdtrack::CTglTgl, fwdtrack::C1Pt21Pt2,
@@ -72,32 +66,6 @@ using MyEventsVtxCov = soa::Join<aod::ReducedEvents, aod::ReducedEventsVtxCov>;
 
 constexpr uint32_t gkMuonFillMap = VarManager::ObjTypes::ReducedMuon |
                                    VarManager::ObjTypes::ReducedMuonExtra;
-
-struct MuonVariables {
-  float pt;
-  float eta;
-  float phi;
-  int sign;
-  uint8_t trackType;
-  float chi2;
-  float chi2MatchMCHMID;
-  float chi2MatchMCHMFT;
-  float matchScoreMCHMFT;
-  float dcaX;
-  float dcaY;
-  float dcaXY;
-};
-
-template <typename Muon>
-MuonVariables extractMuonVariables(Muon const& muon)
-{
-  // Shared quantities used by the output table and template histogram.
-  const auto dcaX = muon.fwdDcaX();
-  const auto dcaY = muon.fwdDcaY();
-  return {muon.pt(), muon.eta(), muon.phi(), muon.sign(), muon.trackType(),
-          muon.chi2(), muon.chi2MatchMCHMID(), muon.chi2MatchMCHMFT(),
-          muon.matchScoreMCHMFT(), dcaX, dcaY, std::hypot(dcaX, dcaY)};
-}
 
 struct MuonReader {
   Produces<aod::MuonInfo> muonInfo;
@@ -127,61 +95,27 @@ struct MuonReader {
     histogram->GetAxis(2)->SetBinLabel(1, "real data");
   }
 
-  template <typename Muon>
-  bool passesMuonQualityCut(Muon const& muon)
+  std::unordered_map<int64_t, int> countMuonAssociations(aod::ReducedMuonsAssoc const& associations) const
   {
-    VarManager::FillTrack<gkMuonFillMap>(muon);
-    return muonQualityCut->isSelected(VarManager::fgValues);
-  }
-
-  template <typename Muon>
-  bool isGlobalMuon(Muon const& muon) const
-  {
-    return muon.trackType() == 0;
-  }
-
-  struct MuonAssociationInfo {
-    int nAssociations = 0;
-    int64_t firstReducedEventId = -1;
-    std::unordered_set<int64_t> reducedEventIds;
-  };
-
-  std::unordered_map<int64_t, MuonAssociationInfo> collectMuonAssociations(
-    aod::ReducedMuonsAssoc const& associations) const
-  {
-    std::unordered_map<int64_t, MuonAssociationInfo> associationInfoByMuon;
+    std::unordered_map<int64_t, int> associationCounts;
     for (auto const& association : associations) {
-      auto& info = associationInfoByMuon[association.reducedmuonId()];
-      const auto eventId = association.reducedeventId();
-      if (info.reducedEventIds.insert(eventId).second) {
-        if (info.nAssociations == 0) {
-          // Keep the first association in table order for the collision covariance output.
-          info.firstReducedEventId = eventId;
-        }
-        ++info.nAssociations;
-      }
+      ++associationCounts[association.reducedmuonId()];
     }
-    return associationInfoByMuon;
-  }
-
-  MuonAssociationInfo const* getMuonAssociationInfo(
-    std::unordered_map<int64_t, MuonAssociationInfo> const& associationInfoByMuon, int64_t muonId) const
-  {
-    const auto it = associationInfoByMuon.find(muonId);
-    return it == associationInfoByMuon.end() ? nullptr : &it->second;
+    return associationCounts;
   }
 
   template <bool isMC, typename Muons>
   void processMuons(Muons const& muons, aod::ReducedMuonsAssoc const& associations,
                     MyEventsVtxCov const& eventVtxCov)
   {
-    const auto associationInfoByMuon = collectMuonAssociations(associations);
+    const auto associationCounts = countMuonAssociations(associations);
     for (auto const& muon : muons) {
-      if (!passesMuonQualityCut(muon)) {
+      VarManager::FillTrack<gkMuonFillMap>(muon);
+      if (!muonQualityCut->isSelected(VarManager::fgValues)) {
         continue;
       }
-      const auto* associationInfo = getMuonAssociationInfo(associationInfoByMuon, muon.globalIndex());
-      const int nAssociations = associationInfo ? associationInfo->nAssociations : 0;
+      const auto association = associationCounts.find(muon.globalIndex());
+      const int nAssociations = association == associationCounts.end() ? 0 : association->second;
       int mcMask = 0;
       int mcReducedFlags = 0;
       if constexpr (isMC) {
@@ -192,28 +126,26 @@ struct MuonReader {
       float eventCovXX = -999.f;
       float eventCovYY = -999.f;
       const auto eventOffset = static_cast<int64_t>(eventVtxCov.offset());
-      const auto localEventId = associationInfo ? associationInfo->firstReducedEventId - eventOffset : -1;
+      const auto localEventId = static_cast<int64_t>(muon.reducedeventId()) - eventOffset;
       if (localEventId >= 0 && localEventId < static_cast<int64_t>(eventVtxCov.size())) {
         const auto eventCov = eventVtxCov.iteratorAt(localEventId);
         eventCovXX = eventCov.covXX();
         eventCovYY = eventCov.covYY();
       }
 
-      const auto v = extractMuonVariables(muon);
-      // The dynamic momentum columns are derived from pT/eta/phi, so the writer receives only stored columns.
-      muonInfo(muon.filteringFlags(), v.pt, v.eta, v.phi, v.sign, nAssociations,
+      const auto dcaX = muon.fwdDcaX();
+      const auto dcaY = muon.fwdDcaY();
+      muonInfo(muon.filteringFlags(), muon.pt(), muon.eta(), muon.phi(), nAssociations,
                muon.pDca(), muon.rAtAbsorberEnd(),
-               v.chi2, v.chi2MatchMCHMID, v.chi2MatchMCHMFT, v.matchScoreMCHMFT,
-               v.trackType, v.dcaX, v.dcaY, v.dcaXY,
-               muon.trackTime(), muon.trackTimeRes(), muon.x(), muon.y(), muon.z(),
+               muon.chi2(), muon.chi2MatchMCHMID(), muon.chi2MatchMCHMFT(), muon.matchScoreMCHMFT(),
+               muon.trackType(), dcaX, dcaY, std::hypot(dcaX, dcaY),
+               muon.x(), muon.y(), muon.z(),
                muon.rawPhi(), muon.tgl(), muon.signed1Pt(),
                muon.cXX(), muon.cYY(), muon.cPhiPhi(), muon.cTglTgl(), muon.c1Pt21Pt2(),
                eventCovXX, eventCovYY, mcMask, mcReducedFlags);
 
-      // Keep the existing histogram's global-muon selection and real-data label.
-      if (isGlobalMuon(muon)) {
-        histos.fill(HIST("hMuonTemplate"), v.pt, v.dcaXY, isMC ? mcReducedFlags : -1, nAssociations);
-      }
+      histos.fill(HIST("hMuonTemplate"), muon.pt(), std::hypot(dcaX, dcaY),
+                  isMC ? mcReducedFlags : -1, nAssociations);
     }
   }
 
