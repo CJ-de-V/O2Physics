@@ -46,7 +46,7 @@ DECLARE_SOA_COLUMN(DcaXY, dcaXY, float);
 DECLARE_SOA_TABLE(MuonInfo, "AOD", "MUINF",
                   o2::soa::Index<>,
                   reducedmuon::FilteringFlags,
-                  reducedmuon::Pt, reducedmuon::Eta, reducedmuon::Phi,
+                  reducedmuon::Pt, reducedmuon::Eta,
                   muonreader::NAssociations,
                   fwdtrack::PDca, fwdtrack::RAtAbsorberEnd,
                   fwdtrack::Chi2, fwdtrack::Chi2MatchMCHMID, fwdtrack::Chi2MatchMCHMFT,
@@ -77,7 +77,7 @@ struct MuonReader {
   ConfigurableAxis axisPt{"axisPt", {80, 0.0, 20.0}, "p_{T} (GeV/c)"};
   ConfigurableAxis axisDCAxy{"axisDCAxy", {1000, 0.0, 5.0}, "DCA_{XY} (cm)"};
   ConfigurableAxis axisMcReducedFlags{"axisMcReducedFlags", {67, -1.5, 65.5}, "MC reduced flags (-1 for real data)"};
-  ConfigurableAxis axisNAssociations{"axisNAssociations", {20, -0.5, 19.5}, "Number of muon-collision associations"};
+  ConfigurableAxis axisNAssociations{"axisNAssociations", {10, -0.5, 9.5}, "Number of muon-collision associations"};
 
   HistogramRegistry histos{"histos", {}, OutputObjHandlingPolicy::AnalysisObject};
 
@@ -92,50 +92,48 @@ struct MuonReader {
                "Muon template; p_{T} (GeV/c); DCA_{XY} (cm); MC reduced flags; number of associations",
                HistType::kTHnSparseF, {axisPt, axisDCAxy, axisMcReducedFlags, axisNAssociations});
     auto histogram = histos.get<THnSparse>(HIST("hMuonTemplate"));
-    histogram->GetAxis(2)->SetBinLabel(1, "real data");
-  }
-
-  std::unordered_map<int64_t, int> countMuonAssociations(aod::ReducedMuonsAssoc const& associations) const
-  {
-    std::unordered_map<int64_t, int> associationCounts;
-    for (auto const& association : associations) {
-      ++associationCounts[association.reducedmuonId()];
-    }
-    return associationCounts;
+    histogram->GetAxis(2)->SetBinLabel(1, "Real data / Unidentified");
   }
 
   template <bool isMC, typename Muons>
-  void processMuons(Muons const& muons, aod::ReducedMuonsAssoc const& associations,
-                    MyEventsVtxCov const& eventVtxCov)
+  void processMuons(Muons const& muons, aod::ReducedMuonsAssoc const& associations)
   {
-    const auto associationCounts = countMuonAssociations(associations);
+    struct MuonAssociationInfo {
+      int nAssociations = 0;
+      float covXX = -1.f;
+      float covYY = -1.f;
+    };
+    std::unordered_map<int64_t, MuonAssociationInfo> associationInfoByMuon;
+    for (auto const& association : associations) {
+      auto& info = associationInfoByMuon[association.reducedmuonId()];
+      if (info.nAssociations == 0) {
+        const auto event = association.template reducedevent_as<MyEventsVtxCov>();
+        info.covXX = event.covXX();
+        info.covYY = event.covYY();
+      }
+      ++info.nAssociations;
+    }
+
     for (auto const& muon : muons) {
       VarManager::FillTrack<gkMuonFillMap>(muon);
       if (!muonQualityCut->isSelected(VarManager::fgValues)) {
         continue;
       }
-      const auto association = associationCounts.find(muon.globalIndex());
-      const int nAssociations = association == associationCounts.end() ? 0 : association->second;
-      int mcMask = 0;
-      int mcReducedFlags = 0;
+      const auto association = associationInfoByMuon.find(muon.globalIndex());
+      const int nAssociations = association == associationInfoByMuon.end() ? 0 : association->second.nAssociations;
+      int mcMask = -1;
+      int mcReducedFlags = -1;
       if constexpr (isMC) {
         mcMask = muon.mcMask();
         mcReducedFlags = muon.mcReducedFlags();
       }
 
-      float eventCovXX = -999.f;
-      float eventCovYY = -999.f;
-      const auto eventOffset = static_cast<int64_t>(eventVtxCov.offset());
-      const auto localEventId = static_cast<int64_t>(muon.reducedeventId()) - eventOffset;
-      if (localEventId >= 0 && localEventId < static_cast<int64_t>(eventVtxCov.size())) {
-        const auto eventCov = eventVtxCov.iteratorAt(localEventId);
-        eventCovXX = eventCov.covXX();
-        eventCovYY = eventCov.covYY();
-      }
+      const float eventCovXX = association == associationInfoByMuon.end() ? -1.f : association->second.covXX;
+      const float eventCovYY = association == associationInfoByMuon.end() ? -1.f : association->second.covYY;
 
       const auto dcaX = muon.fwdDcaX();
       const auto dcaY = muon.fwdDcaY();
-      muonInfo(muon.filteringFlags(), muon.pt(), muon.eta(), muon.phi(), nAssociations,
+      muonInfo(muon.filteringFlags(), muon.pt(), muon.eta(), nAssociations,
                muon.pDca(), muon.rAtAbsorberEnd(),
                muon.chi2(), muon.chi2MatchMCHMID(), muon.chi2MatchMCHMFT(), muon.matchScoreMCHMFT(),
                muon.trackType(), dcaX, dcaY, std::hypot(dcaX, dcaY),
@@ -150,15 +148,15 @@ struct MuonReader {
   }
 
   void processMC(MyMuonTracksMC const& muons, aod::ReducedMuonsAssoc const& associations,
-                 MyEventsVtxCov const& eventVtxCov)
+                 MyEventsVtxCov const&)
   {
-    processMuons<true>(muons, associations, eventVtxCov);
+    processMuons<true>(muons, associations);
   }
 
   void processData(MyMuonTracksRD const& muons, aod::ReducedMuonsAssoc const& associations,
-                   MyEventsVtxCov const& eventVtxCov)
+                   MyEventsVtxCov const&)
   {
-    processMuons<false>(muons, associations, eventVtxCov);
+    processMuons<false>(muons, associations);
   }
 
   PROCESS_SWITCH(MuonReader, processMC, "Process MC muons", false);
